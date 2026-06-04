@@ -1,0 +1,23 @@
+# Ruby / Bundler
+.bundle/
+vendor/bundle/
+*.gem
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs / tmp
+log/
+tmp/
+*.log
+
+# Local upload / reference image dirs (created at runtime, not source)
+**/public/uploads/
+**/public/images/

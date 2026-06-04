@@ -1,0 +1,218 @@
+<section class="card">
+  <h2>Find the photo with the most similar face</h2>
+  <p class="muted">Uses face-api.js to extract a 128-dim face embedding and return the closest match. Nothing is uploaded.</p>
+
+  <details class="hint">
+    <summary>How to use photos from the Mac Photos app</summary>
+    <p>The macOS Photos library is a sealed package, so Finder can't browse inside it. Use one of these workarounds:</p>
+    <ul>
+      <li><strong>Option A (export on the fly)</strong>: in Photos, select the photos → menu <em>File → Export → Export Photos…</em> → save them to your Desktop → pick them here.</li>
+      <li><strong>Option B (use a normal folder)</strong>: pick images that already live in <code>~/Pictures</code> or <code>~/Downloads</code>.</li>
+    </ul>
+    <p class="small muted">On iPhone / iPad / Android, the file picker shows your Photo Library automatically.</p>
+  </details>
+
+  <p id="modelStatus" class="muted small progress">Loading face recognition models… (one-time ~7MB download)</p>
+
+  <ol class="steps">
+    <li>
+      <span class="step-num">1</span>
+      <div class="step-body">
+        <h3>Pick a face photo to search for</h3>
+        <label class="file-drop">
+          <input type="file" accept="image/*" id="queryInput" required>
+          <span class="file-drop__text" data-default="Click to pick a photo">Click to pick a photo</span>
+          <span class="file-drop__hint">A clear front-facing portrait works best</span>
+        </label>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-num">2</span>
+      <div class="step-body">
+        <h3>Pick the photos to compare against</h3>
+        <label class="file-drop">
+          <input type="file" accept="image/*" id="libraryInput" multiple required>
+          <span class="file-drop__text" data-default="Pick multiple photos at once">Pick multiple photos at once</span>
+          <span class="file-drop__hint">Photos without a face are skipped automatically</span>
+        </label>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-num">3</span>
+      <div class="step-body">
+        <button type="button" id="searchBtn" class="btn btn-primary" disabled>Search</button>
+        <p id="progress" class="muted small progress" aria-live="polite"></p>
+      </div>
+    </li>
+  </ol>
+
+  <div id="result" class="result-block" hidden>
+    <h3>Result</h3>
+    <div class="result-grid">
+      <figure class="result-card">
+        <figcaption>Your image</figcaption>
+        <img id="queryPreview" alt="query">
+      </figure>
+
+      <div class="arrow">→</div>
+
+      <figure class="result-card result-card--match">
+        <figcaption>Closest face match</figcaption>
+        <img id="matchPreview" alt="best match">
+        <p id="matchName" class="muted small"></p>
+      </figure>
+    </div>
+
+    <div class="score-box">
+      <span class="score-label">Face distance</span>
+      <span class="score-value" id="score"></span>
+      <p id="verdict" class="small"></p>
+      <p class="muted small">Lower is more similar. Distances <strong>under 0.6</strong> are typically considered the same person.</p>
+    </div>
+
+    <p id="skipNote" class="muted small"></p>
+
+    <button type="button" id="resetBtn" class="btn btn-secondary">Try another</button>
+  </div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/";
+
+  function wireLabel(inputId) {
+    const input = $(inputId);
+    const text  = input.closest("label").querySelector(".file-drop__text");
+    input.addEventListener("change", () => {
+      const n = input.files.length;
+      if (n === 0)      text.textContent = text.dataset.default;
+      else if (n === 1) text.textContent = input.files[0].name;
+      else              text.textContent = `${n} photos selected`;
+    });
+  }
+  wireLabel("queryInput");
+  wireLabel("libraryInput");
+
+  (async () => {
+    try {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+        faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+        faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+      ]);
+      $("modelStatus").textContent = "Face models ready ✓";
+      $("modelStatus").classList.add("ok");
+      $("searchBtn").disabled = false;
+    } catch (e) {
+      console.error(e);
+      $("modelStatus").textContent = "Model load failed: " + e.message;
+    }
+  })();
+
+  async function faceDescriptor(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await faceapi.fetchImage(url);
+      const result = await faceapi
+        .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.5 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+      return result ? result.descriptor : null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function distance(a, b) {
+    let s = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i] - b[i];
+      s += d * d;
+    }
+    return Math.sqrt(s);
+  }
+
+  $("searchBtn").addEventListener("click", async () => {
+    const queryFile = $("queryInput").files[0];
+    const libFiles  = Array.from($("libraryInput").files);
+
+    if (!queryFile) { alert("Please pick a query face photo"); return; }
+    if (libFiles.length === 0) { alert("Please pick photos to compare against"); return; }
+
+    $("searchBtn").disabled = true;
+    $("progress").textContent = "Analyzing the query face...";
+
+    try {
+      const queryDesc = await faceDescriptor(queryFile);
+      if (!queryDesc) {
+        $("progress").textContent = "No face detected in the query image. Try a clearer photo.";
+        return;
+      }
+
+      let bestFile  = null;
+      let bestScore = Infinity;
+      let skipped   = 0;
+
+      for (let i = 0; i < libFiles.length; i++) {
+        $("progress").textContent = `Comparing ${i + 1} / ${libFiles.length}`;
+        await new Promise(r => setTimeout(r, 0));
+
+        try {
+          const desc = await faceDescriptor(libFiles[i]);
+          if (!desc) { skipped++; continue; }
+          const s = distance(queryDesc, desc);
+          if (s < bestScore) {
+            bestScore = s;
+            bestFile  = libFiles[i];
+          }
+        } catch (e) {
+          console.warn("skipped:", libFiles[i].name, e);
+          skipped++;
+        }
+      }
+
+      if (!bestFile) {
+        $("progress").textContent = `No faces detected in the library (skipped: ${skipped})`;
+        return;
+      }
+
+      $("queryPreview").src = URL.createObjectURL(queryFile);
+      $("matchPreview").src = URL.createObjectURL(bestFile);
+      $("matchName").textContent = bestFile.name;
+      $("score").textContent = bestScore.toFixed(3);
+
+      const verdict = $("verdict");
+      verdict.classList.remove("good", "ok", "bad");
+      if (bestScore < 0.45)      { verdict.textContent = "→ Almost certainly the same person";    verdict.classList.add("good"); }
+      else if (bestScore < 0.6)  { verdict.textContent = "→ Likely the same person";              verdict.classList.add("ok"); }
+      else if (bestScore < 0.8)  { verdict.textContent = "→ Similar but possibly different";      verdict.classList.add("bad"); }
+      else                       { verdict.textContent = "→ Probably a different person";        verdict.classList.add("bad"); }
+
+      $("skipNote").textContent = skipped > 0
+        ? `${skipped} photo(s) were skipped (no face detected)`
+        : "";
+
+      $("result").hidden = false;
+      $("progress").textContent = "Done!";
+      $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+    } finally {
+      $("searchBtn").disabled = false;
+    }
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    $("result").hidden = true;
+    $("progress").textContent = "";
+    ["queryInput", "libraryInput"].forEach(id => {
+      $(id).value = "";
+      const t = $(id).closest("label").querySelector(".file-drop__text");
+      t.textContent = t.dataset.default;
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+})();
+</script>

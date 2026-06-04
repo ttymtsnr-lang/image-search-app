@@ -1,0 +1,222 @@
+<section class="card">
+  <h2>顔が一番似ている写真を探す</h2>
+  <p class="muted">顔認識モデル（face-api.js）で 128 次元の顔特徴ベクトルを作り、距離が近い1枚を返します。画像はサーバに送られません。</p>
+
+  <details class="hint">
+    <summary>Mac の「写真」アプリの写真を使うには</summary>
+    <p>Mac の「写真」ライブラリは Finder からは中身が見えないパッケージになっています。下のどちらかの方法で写真を取り出してください。</p>
+    <ul>
+      <li><strong>方法 A（その場で書き出す）</strong>：「写真」アプリで対象を選択 → メニュー「ファイル → 書き出す → 写真を書き出す…」→ デスクトップなどに保存 → このページで選ぶ</li>
+      <li><strong>方法 B（普段から使うフォルダから選ぶ）</strong>：<code>~/Pictures</code> や <code>~/Downloads</code> に入っている画像をそのまま選ぶ</li>
+    </ul>
+    <p class="small muted">iPhone / iPad / Android では、ファイル選択時に自動的に「写真ライブラリ」が出てきます。</p>
+  </details>
+
+  <p id="modelStatus" class="muted small progress">顔認識モデルを読み込んでいます… (初回のみ約 7MB)</p>
+
+  <ol class="steps">
+    <li>
+      <span class="step-num">1</span>
+      <div class="step-body">
+        <h3>検索したい人の顔写真を1枚選ぶ</h3>
+        <label class="file-drop">
+          <input type="file" accept="image/*" id="queryInput" required>
+          <span class="file-drop__text" data-default="クリックして写真を選ぶ">クリックして写真を選ぶ</span>
+          <span class="file-drop__hint">顔がはっきり写ってる写真がおすすめ</span>
+        </label>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-num">2</span>
+      <div class="step-body">
+        <h3>比較対象の写真を複数枚選ぶ</h3>
+        <label class="file-drop">
+          <input type="file" accept="image/*" id="libraryInput" multiple required>
+          <span class="file-drop__text" data-default="写真アプリから複数枚まとめて選ぶ">写真アプリから複数枚まとめて選ぶ</span>
+          <span class="file-drop__hint">顔が写ってない写真は自動でスキップされます</span>
+        </label>
+      </div>
+    </li>
+
+    <li>
+      <span class="step-num">3</span>
+      <div class="step-body">
+        <button type="button" id="searchBtn" class="btn btn-primary" disabled>検索する</button>
+        <p id="progress" class="muted small progress" aria-live="polite"></p>
+      </div>
+    </li>
+  </ol>
+
+  <div id="result" class="result-block" hidden>
+    <h3>検索結果</h3>
+    <div class="result-grid">
+      <figure class="result-card">
+        <figcaption>あなたの画像</figcaption>
+        <img id="queryPreview" alt="query">
+      </figure>
+
+      <div class="arrow">→</div>
+
+      <figure class="result-card result-card--match">
+        <figcaption>一番顔が似ている写真</figcaption>
+        <img id="matchPreview" alt="best match">
+        <p id="matchName" class="muted small"></p>
+      </figure>
+    </div>
+
+    <div class="score-box">
+      <span class="score-label">顔の距離スコア</span>
+      <span class="score-value" id="score"></span>
+      <p id="verdict" class="small"></p>
+      <p class="muted small">0 に近いほど似ています。一般的に <strong>0.6 未満なら同一人物</strong> と判定されます。</p>
+    </div>
+
+    <p id="skipNote" class="muted small"></p>
+
+    <button type="button" id="resetBtn" class="btn btn-secondary">もう一度試す</button>
+  </div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/";
+
+  // ファイル選択時のラベル更新
+  function wireLabel(inputId) {
+    const input = $(inputId);
+    const text  = input.closest("label").querySelector(".file-drop__text");
+    input.addEventListener("change", () => {
+      const n = input.files.length;
+      if (n === 0)      text.textContent = text.dataset.default;
+      else if (n === 1) text.textContent = input.files[0].name;
+      else              text.textContent = `${n} 枚 選択中`;
+    });
+  }
+  wireLabel("queryInput");
+  wireLabel("libraryInput");
+
+  // モデル読み込み
+  (async () => {
+    try {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+        faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+        faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+      ]);
+      $("modelStatus").textContent = "顔認識モデル準備完了 ✓";
+      $("modelStatus").classList.add("ok");
+      $("searchBtn").disabled = false;
+    } catch (e) {
+      console.error(e);
+      $("modelStatus").textContent = "モデルの読み込みに失敗しました: " + e.message;
+    }
+  })();
+
+  // 画像 → 顔の 128 次元特徴ベクトル（顔がなければ null）
+  async function faceDescriptor(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await faceapi.fetchImage(url);
+      const result = await faceapi
+        .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.5 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+      return result ? result.descriptor : null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // ユークリッド距離
+  function distance(a, b) {
+    let s = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i] - b[i];
+      s += d * d;
+    }
+    return Math.sqrt(s);
+  }
+
+  $("searchBtn").addEventListener("click", async () => {
+    const queryFile = $("queryInput").files[0];
+    const libFiles  = Array.from($("libraryInput").files);
+
+    if (!queryFile) { alert("検索したい人の顔写真を選んでください"); return; }
+    if (libFiles.length === 0) { alert("比較対象の写真を選んでください"); return; }
+
+    $("searchBtn").disabled = true;
+    $("progress").textContent = "検索画像の顔を解析中...";
+
+    try {
+      const queryDesc = await faceDescriptor(queryFile);
+      if (!queryDesc) {
+        $("progress").textContent = "検索画像から顔を検出できませんでした。別の写真でお試しください。";
+        return;
+      }
+
+      let bestFile  = null;
+      let bestScore = Infinity;
+      let skipped   = 0;
+
+      for (let i = 0; i < libFiles.length; i++) {
+        $("progress").textContent = `比較中 ${i + 1} / ${libFiles.length}`;
+        await new Promise(r => setTimeout(r, 0)); // UI 更新
+
+        try {
+          const desc = await faceDescriptor(libFiles[i]);
+          if (!desc) { skipped++; continue; }
+          const s = distance(queryDesc, desc);
+          if (s < bestScore) {
+            bestScore = s;
+            bestFile  = libFiles[i];
+          }
+        } catch (e) {
+          console.warn("読み込み失敗:", libFiles[i].name, e);
+          skipped++;
+        }
+      }
+
+      if (!bestFile) {
+        $("progress").textContent = `比較対象から顔を検出できませんでした (スキップ: ${skipped} 枚)`;
+        return;
+      }
+
+      $("queryPreview").src = URL.createObjectURL(queryFile);
+      $("matchPreview").src = URL.createObjectURL(bestFile);
+      $("matchName").textContent = bestFile.name;
+      $("score").textContent = bestScore.toFixed(3);
+
+      const verdict = $("verdict");
+      verdict.classList.remove("good", "ok", "bad");
+      if (bestScore < 0.45)      { verdict.textContent = "→ ほぼ確実に同一人物です";      verdict.classList.add("good"); }
+      else if (bestScore < 0.6)  { verdict.textContent = "→ 同一人物の可能性が高いです";   verdict.classList.add("ok"); }
+      else if (bestScore < 0.8)  { verdict.textContent = "→ 似ていますが別人かもしれません"; verdict.classList.add("bad"); }
+      else                       { verdict.textContent = "→ 別人の可能性が高いです";        verdict.classList.add("bad"); }
+
+      $("skipNote").textContent = skipped > 0
+        ? `※ 顔が検出できず ${skipped} 枚スキップされました`
+        : "";
+
+      $("result").hidden = false;
+      $("progress").textContent = "完了！";
+      $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+    } finally {
+      $("searchBtn").disabled = false;
+    }
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    $("result").hidden = true;
+    $("progress").textContent = "";
+    ["queryInput", "libraryInput"].forEach(id => {
+      $(id).value = "";
+      const t = $(id).closest("label").querySelector(".file-drop__text");
+      t.textContent = t.dataset.default;
+    });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+})();
+</script>
